@@ -2494,6 +2494,21 @@ impl PlanApp {
         }
     }
 
+    /// 除了「当天记录」列表弹窗外，是否还有别的对话框开着。
+    ///
+    /// 用途：`ui_day_popup` 的「点外面关闭」判断。从列表弹窗点「＋ 添加」
+    /// 打开编辑框后，点编辑框里的「保存」按钮，那个位置在列表弹窗矩形之外
+    /// ——若不排除这种情况，保存动作会被误判成「点了外面」，把列表弹窗一起关掉。
+    /// 用户明确要求：保存后双击打开的列表弹窗要保留。
+    fn other_dialog_open_besides_day_popup(&self) -> bool {
+        self.edit.is_some()
+            || self.view_record.is_some()
+            || self.delete_prompt.is_some()
+            || self.record_delete_prompt.is_some()
+            || self.show_settings
+            || self.show_conflicts
+    }
+
     fn open_edit_record(&mut self, record_id: Uuid) {
         let Some(r) = self.doc.record(record_id) else {
             return;
@@ -4183,12 +4198,18 @@ fn ui_day_popup(app: &mut PlanApp, ctx: &egui::Context) {
     let mut open = true;
     let mut close = false;
     // 点窗口外面的空白处就收起，符合弹窗的直觉；点窗口内部不算。
-    let outside_clicked = ctx.input(|i| {
-        i.pointer.any_click()
-            && app
-                .day_popup_rect
-                .is_some_and(|r| !r.contains(i.pointer.interact_pos().unwrap_or_default()))
-    });
+    //
+    // 但**有其它对话框开着时不能这么判**：从「当天记录」弹窗点「＋ 添加」
+    // 会打开编辑对话框，之后点编辑框的「保存」按钮，那个位置在本弹窗矩形
+    // 之外 → 会被误判成「点了外面」把当天的记录列表弹窗一起关掉。
+    // 用户明确要求：从「＋ 添加」保存后，双击打开的这个列表弹窗要保留。
+    let outside_clicked = !app.other_dialog_open_besides_day_popup()
+        && ctx.input(|i| {
+            i.pointer.any_click()
+                && app
+                    .day_popup_rect
+                    .is_some_and(|r| !r.contains(i.pointer.interact_pos().unwrap_or_default()))
+        });
     let window = egui::Window::new("当天记录")
         .title_bar(false)
         .collapsible(false)
@@ -6816,6 +6837,36 @@ mod workflow_tests {
         // 下一槽位照常弹（延后不限的记录继续按间隔提醒）
         let next = slot + chrono::Duration::minutes(60) + chrono::Duration::minutes(1);
         assert!(r.check_fire(&next).is_some(), "下一槽位应照常弹");
+    }
+
+    /// 从「当天记录」列表弹窗点「＋ 添加」→ 保存时，不能把列表弹窗关掉。
+    /// 判据：有其它对话框开着时，列表弹窗不做「点外面关闭」。
+    #[test]
+    fn day_popup_survives_while_edit_dialog_open() {
+        let mut app = base_app();
+        app.day_popup = Some(date(2026, 11, 16));
+
+        // 只开列表弹窗：允许外点关闭
+        assert!(!app.other_dialog_open_besides_day_popup());
+
+        // 点「＋ 添加」打开编辑框后：不允许外点关闭（否则保存会连带关掉列表）
+        app.edit = Some(EditState::new_record(date(2026, 11, 16)));
+        assert!(
+            app.other_dialog_open_besides_day_popup(),
+            "编辑框开着时，应阻止列表弹窗的外点关闭"
+        );
+
+        // 保存后编辑框关闭 → 恢复正常外点行为
+        app.edit = None;
+        assert!(!app.other_dialog_open_besides_day_popup());
+
+        // 其它对话框同样生效
+        app.show_settings = true;
+        assert!(app.other_dialog_open_besides_day_popup());
+        app.show_settings = false;
+
+        app.view_record = Some(Uuid::new_v4());
+        assert!(app.other_dialog_open_besides_day_popup());
     }
 
     #[test]

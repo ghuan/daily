@@ -2037,7 +2037,16 @@ impl PlanApp {
                             // 新模型下数据目录本身就是 git 工作副本，pull 已直接落到数据上）
                             if matches!(what, "pull" | "startup-pull" | "sync") {
                                 let backend = build_backend(&self.settings);
-                                if let Ok(doc) = backend.load() {
+                                if let Ok(mut doc) = backend.load() {
+                                    // 保留本机已推进的 last_fired：它是「本机提醒到哪了」
+                                    // 的本地状态，不该被远端覆盖。pull 用
+                                    // `git reset --hard` 强制覆盖文件，若远端那份
+                                    // last_fired 更旧，覆盖回来会让 tick 判定「该弹」
+                                    // → 关掉的卡片又弹一次（用户反馈的「同步后触发一次」）。
+                                    // 这也与 user_content_eq 把 last_fired 排除在
+                                    // 用户内容之外的设计一致：它不进冲突比对，同理
+                                    // 也不该被远端回滚。
+                                    Self::merge_last_fired_from(&mut doc, &self.doc);
                                     self.doc = doc;
                                     // 注意：**不要**清空 self.popups。
                                     // 弹窗有自己的生命周期（tick() 里按 in_reminder_window
@@ -2491,6 +2500,29 @@ impl PlanApp {
         }
         if keep != DialogKeep::Conflicts {
             self.show_conflicts = false;
+        }
+    }
+
+    /// git 同步重载数据时，保留本机已推进的 `last_fired`。
+    ///
+    /// `pull` 用 `git reset --hard` 强制覆盖数据文件，若远端那份
+    /// `last_fired` 更旧，覆盖回来会让 tick 判定「该弹」→ 关掉的卡片又弹一次。
+    /// `last_fired` 是「本机提醒到哪了」的本地状态，与 `user_content_eq`
+    /// 把它排除在用户内容之外的设计一致：不进冲突比对，也不该被远端回滚。
+    ///
+    /// 取两者中**更新**的那个，避免把远端正常推进也压掉。
+    fn merge_last_fired_from(remote: &mut Doc, local: &Doc) {
+        for r in remote.records.iter_mut() {
+            if let Some(local_lf) = local
+                .records
+                .iter()
+                .find(|x| x.id == r.id)
+                .and_then(|x| x.last_fired)
+            {
+                if r.last_fired.is_none_or(|lf| local_lf > lf) {
+                    r.last_fired = Some(local_lf);
+                }
+            }
         }
     }
 
@@ -6841,6 +6873,60 @@ mod workflow_tests {
 
     /// 从「当天记录」列表弹窗点「＋ 添加」→ 保存时，不能把列表弹窗关掉。
     /// 判据：有其它对话框开着时，列表弹窗不做「点外面关闭」。
+    /// git pull 重载数据时，本机更新的 last_fired 不能被远端旧值覆盖。
+    /// 否则关掉的卡片会在同步后又被弹一次（用户反馈的「同步后触发一次」）。
+    #[test]
+    fn merge_last_fired_keeps_newer_local_value() {
+        let now = Local::now();
+        let id = Uuid::new_v4();
+        let old_lf = now - chrono::Duration::hours(2);
+        let new_lf = now - chrono::Duration::minutes(1);
+
+        let mk = |lf: Option<chrono::DateTime<Local>>| {
+            let mut r = DayRecord::standalone(
+                now.date_naive(),
+                "测试".into(),
+                String::new(),
+                NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default(),
+            );
+            r.id = id;
+            r.last_fired = lf;
+            r
+        };
+
+        // 远端旧（old_lf）、本机新（new_lf）→ 保留本机新值
+        let mut remote = Doc::default();
+        remote.records = vec![mk(Some(old_lf))];
+        let local = Doc::default();
+        let mut local = local;
+        local.records = vec![mk(Some(new_lf))];
+        PlanApp::merge_last_fired_from(&mut remote, &local);
+        assert_eq!(remote.records[0].last_fired, Some(new_lf), "应保留更新的本机值");
+
+        // 远端新、本机旧 → 采用远端（不倒退本机）
+        let mut remote2 = Doc::default();
+        remote2.records = vec![mk(Some(new_lf))];
+        let mut local2 = Doc::default();
+        local2.records = vec![mk(Some(old_lf))];
+        PlanApp::merge_last_fired_from(&mut remote2, &local2);
+        assert_eq!(remote2.records[0].last_fired, Some(new_lf), "不应把远端更新值压回旧值");
+
+        // 远端为 None、本机有值 → 用本机值（避免首响重复弹）
+        let mut remote3 = Doc::default();
+        remote3.records = vec![mk(None)];
+        let mut local3 = Doc::default();
+        local3.records = vec![mk(Some(new_lf))];
+        PlanApp::merge_last_fired_from(&mut remote3, &local3);
+        assert_eq!(remote3.records[0].last_fired, Some(new_lf));
+
+        // 本机没有这条记录（全新设备）→ 保持远端原值
+        let mut remote4 = Doc::default();
+        remote4.records = vec![mk(Some(old_lf))];
+        let empty = Doc::default();
+        PlanApp::merge_last_fired_from(&mut remote4, &empty);
+        assert_eq!(remote4.records[0].last_fired, Some(old_lf));
+    }
+
     #[test]
     fn day_popup_survives_while_edit_dialog_open() {
         let mut app = base_app();

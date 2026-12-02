@@ -1032,7 +1032,7 @@ impl DateView {
     const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Calendar];
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepeatKind {
     Daily,
     Weekly,
@@ -1175,7 +1175,15 @@ impl EditState {
             note: p.note.clone(),
             hour: p.time.hour(),
             minute: p.time.minute(),
-            repeat_kind,
+            // 农历下拉只提供「每月 / 每年」。若旧数据是「每天 / 每周」，
+            // 打开编辑时统一显示为「每月」，避免下拉里选不中当前值。
+            repeat_kind: if p.calendar == Calendar::Lunar
+                && matches!(repeat_kind, RepeatKind::Daily | RepeatKind::Weekly)
+            {
+                RepeatKind::Monthly
+            } else {
+                repeat_kind
+            },
             calendar: p.calendar,
             adv_days: p.remind.advance_days,
         adv_minutes: p.remind.advance_minutes,
@@ -6603,9 +6611,12 @@ fn ui_edit_dialog(app: &mut PlanApp, ctx: &egui::Context) {
                         .min_size(egui::vec2(64.0, 30.0));
                         if ui.add(button).clicked() && !selected {
                             state.calendar = cal;
-                            // 从公历切到农历时，若当前是「每周」，回落到「每月」
-                            // （农历不提供每周，避免留下不可用的选项）。
-                            if cal == Calendar::Lunar && state.repeat_kind == RepeatKind::Weekly {
+                            // 从公历切到农历时，若当前是「每天」或「每周」，
+                            // 回落到「每月」——农历下拉只提供每月/每年，
+                            // 不能让 selected_text 显示一个下拉里不存在的选项。
+                            if cal == Calendar::Lunar
+                                && matches!(state.repeat_kind, RepeatKind::Daily | RepeatKind::Weekly)
+                            {
                                 state.repeat_kind = RepeatKind::Monthly;
                             }
                         }
@@ -6632,13 +6643,16 @@ fn ui_edit_dialog(app: &mut PlanApp, ctx: &egui::Context) {
                             .selected_text(repeat_kind_label(state.repeat_kind))
                             .width(140.0)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut state.repeat_kind,
-                                    RepeatKind::Daily,
-                                    "每天",
-                                );
-                                // 农历没有星期概念 → 选农历时不提供「每周」
+                                // 选农历时只保留「每月 / 每年」：
+                                // - 每天与日历无关，农历下没有额外意义；
+                                // - 每周依赖公历星期，农历没有这个概念。
+                                // 所以农历的下拉只给这两个真正需要农历的选项。
                                 if state.calendar == Calendar::Solar {
+                                    ui.selectable_value(
+                                        &mut state.repeat_kind,
+                                        RepeatKind::Daily,
+                                        "每天",
+                                    );
                                     ui.selectable_value(
                                         &mut state.repeat_kind,
                                         RepeatKind::Weekly,
@@ -7519,6 +7533,35 @@ mod workflow_tests {
     #[test]
     /// 新建模板时必须保存 calendar，否则选农历会被存成公历
     /// （用户实测：列表里「农历生日」显示成「每年 10 月 19 日」）。
+    /// 农历下拉只提供「每月 / 每年」：每天与日历无关、每周依赖公历星期，
+    /// 两者在农历下都没有意义（用户要求去掉）。
+    /// 旧数据若为「每天/每周」，打开编辑时统一显示成「每月」，
+    /// 避免下拉框里选不中当前值。
+    #[test]
+    fn lunar_template_normalizes_daily_and_weekly_to_monthly() {
+        for rule in [
+            RepeatRule::Daily,
+            RepeatRule::Weekly {
+                weekdays: [true, false, true, false, false, false, false],
+            },
+        ] {
+            let mut t = Plan::new("农历测试".into(), String::new(), time(9, 0));
+            t.calendar = Calendar::Lunar;
+            t.repeat = rule;
+            let state = EditState::from_template(&t);
+            assert_eq!(
+                state.repeat_kind,
+                RepeatKind::Monthly,
+                "农历下 {rule:?} 应回落为每月"
+            );
+        }
+        // 公历保持原样
+        let mut t2 = Plan::new("公历测试".into(), String::new(), time(9, 0));
+        t2.calendar = Calendar::Solar;
+        t2.repeat = RepeatRule::Daily;
+        assert_eq!(EditState::from_template(&t2).repeat_kind, RepeatKind::Daily);
+    }
+
     #[test]
     fn new_template_keeps_lunar_calendar() {
         let mut app = base_app();

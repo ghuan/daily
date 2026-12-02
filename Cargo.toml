@@ -7,6 +7,7 @@ description = "小铃：按日期管理计划与提醒的 Windows 小工具"
 
 [dependencies]
 anyhow = "1"
+chinese-lunisolar-calendar = "0.2"
 auto-launch = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "persistence", "clipboard"] }

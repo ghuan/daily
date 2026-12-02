@@ -4,6 +4,34 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// 重复规则按哪种日历计算。
+///
+/// - `Solar`：公历（格里高利历），现有行为。
+/// - `Lunar`：农历（阴历）。此时 `Weekly` **不可用**——农历没有「星期」，
+///   选农历的模板在 UI 上不提供「每周」选项；若旧数据里出现该组合，
+///   按公历星期兜底（不会 panic）。
+///
+/// 语义约定（用户确认）：
+///   每天 → 每天（与日历无关）
+///   每月 → 农历每月「初N」
+///   每年 → 农历「M 月 N 日」
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Calendar {
+    #[default]
+    Solar,
+    Lunar,
+}
+
+impl Calendar {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solar => "公历",
+            Self::Lunar => "农历",
+        }
+    }
+}
+
 /// 模板的重复周期。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -21,7 +49,17 @@ impl Default for RepeatRule {
 }
 
 impl RepeatRule {
+    /// 按公历显示的规则文案。
     pub fn label(self) -> String {
+        self.label_in(Calendar::Solar)
+    }
+
+    /// 按指定日历显示的规则文案。
+    ///
+    /// 农历下 Monthly/Yearly 换成「农历X月Y日」写法；Daily 与日历无关；
+    /// Weekly 在农历下 UI 不提供，但旧数据若存在仍按公历文案显示。
+    pub fn label_in(self, calendar: Calendar) -> String {
+        let lunar = calendar == Calendar::Lunar;
         match self {
             Self::Daily => "每天".into(),
             Self::Weekly { weekdays } => {
@@ -39,27 +77,70 @@ impl RepeatRule {
                     format!("每周{}", picked.join("、"))
                 }
             }
-            Self::Monthly { day } => format!("每月 {day} 日"),
-            Self::Yearly { month, day } => format!("每年 {month} 月 {day} 日"),
+            Self::Monthly { day } => {
+                if lunar {
+                    format!("农历每月{day}日")
+                } else {
+                    format!("每月 {day} 日")
+                }
+            }
+            Self::Yearly { month, day } => {
+                if lunar {
+                    format!("农历{month}月{day}日")
+                } else {
+                    format!("每年 {month} 月 {day} 日")
+                }
+            }
         }
     }
 
-    /// 某天是否属于该规则。月度按月底兜底，年度 2/29 在平年按 2/28。
+    /// 某天是否属于该规则（公历）。保留给旧的调用点/测试，等价于 `occurs_on_in(date, Calendar::Solar)`。
     pub fn occurs_on(self, date: NaiveDate) -> bool {
+        self.occurs_on_in(date, Calendar::Solar)
+    }
+
+    /// 某天是否属于该规则，按指定日历解释。
+    ///
+    /// 公历：沿用原有行为（月度按月底兜底，年度 2/29 在平年按 2/28）。
+    /// 农历：Monthly/Yearly 换成年月日比较；「三十」在小月按该月末日兜底，
+    /// 与公历的月底处理保持一致。
+    /// Daily 与日历无关；Weekly 在农历下按公历星期兜底（UI 不提供该组合）。
+    pub fn occurs_on_in(self, date: NaiveDate, calendar: Calendar) -> bool {
         match self {
             Self::Daily => true,
             Self::Weekly { weekdays } => weekdays[date.weekday().num_days_from_monday() as usize],
-            Self::Monthly { day } => {
-                let last = last_day_of_month(date.year(), date.month());
-                date.day() == day.clamp(1, 31).min(last)
-            }
-            Self::Yearly { month, day } => {
-                if date.month() != month.clamp(1, 12) {
-                    return false;
+            Self::Monthly { day } => match calendar {
+                Calendar::Solar => {
+                    let last = last_day_of_month(date.year(), date.month());
+                    date.day() == day.clamp(1, 31).min(last)
                 }
-                let last = last_day_of_month(date.year(), date.month());
-                date.day() == day.clamp(1, 31).min(last)
-            }
+                Calendar::Lunar => {
+                    let Some((_, ld)) = solar_to_lunar(date) else {
+                        return false;
+                    };
+                    let last = lunar_days_in_month(date);
+                    ld == day.clamp(1, 30).min(last)
+                }
+            },
+            Self::Yearly { month, day } => match calendar {
+                Calendar::Solar => {
+                    if date.month() != month.clamp(1, 12) {
+                        return false;
+                    }
+                    let last = last_day_of_month(date.year(), date.month());
+                    date.day() == day.clamp(1, 31).min(last)
+                }
+                Calendar::Lunar => {
+                    let Some((lm, ld)) = solar_to_lunar(date) else {
+                        return false;
+                    };
+                    if lm != month.clamp(1, 12) {
+                        return false;
+                    }
+                    let last = lunar_days_in_month(date);
+                    ld == day.clamp(1, 30).min(last)
+                }
+            },
         }
     }
 
@@ -91,6 +172,43 @@ fn last_day_of_month(year: i32, month: u32) -> u32 {
         .and_then(|d| d.pred_opt())
         .map(|d| d.day())
         .unwrap_or(31)
+}
+/// 公历日期 → 农历 (月, 日)。
+///
+/// 闰月按**非闰**的月数返回（如闰四月按 4 月），即「农历四月初八」在闰四月
+/// 也成立——符合「过农历生日」的直觉。
+/// 超出农历库支持范围（1901-02-19 ~ 2101-01-28）返回 None。
+fn solar_to_lunar(date: NaiveDate) -> Option<(u32, u32)> {
+    use chinese_lunisolar_calendar::LunisolarDate;
+    let ld = LunisolarDate::from_date(date).ok()?;
+    // to_u8_raw(): 闰月会 +100，取模还原成 1..=12
+    let raw = ld.to_lunar_month().to_u8_raw();
+    let month = (raw % 100) as u32;
+    let day = ld.to_lunar_day().to_u8() as u32;
+    Some((month.max(1), day.max(1)))
+}
+
+/// 该公历日期所在**农历月**的天数（29 或 30）。
+///
+/// 农历大月 30 天、小月 29 天。用于「每月三十」在小月时兜底到该月末日。
+fn lunar_days_in_month(date: NaiveDate) -> u32 {
+    use chinese_lunisolar_calendar::LunisolarDate;
+    let mut max_day = 1u32;
+    for offset in 0..=30 {
+        let Some(d) = date.checked_add_signed(chrono::Duration::days(offset)) else {
+            break;
+        };
+        let Ok(ld) = LunisolarDate::from_date(d) else {
+            break;
+        };
+        let day = ld.to_lunar_day().to_u8() as u32;
+        // 跨到下一个农历月（日变回 1）就停
+        if offset > 0 && day == 1 {
+            break;
+        }
+        max_day = max_day.max(day);
+    }
+    max_day
 }
 
 /// 提醒窗口：从「计划时间 - 提前天数 - 提前分钟数」开始，到「计划时间 + 延后天数」结束。
@@ -216,6 +334,11 @@ pub struct Plan {
     pub time: NaiveTime,
     #[serde(default)]
     pub repeat: RepeatRule,
+    /// 重复规则按哪种日历解释（公历 / 农历）。
+    ///
+    /// 农历模式下 UI 不提供「每周」（农历没有星期概念）。
+    #[serde(default)]
+    pub calendar: Calendar,
     /// 提醒策略（到点 / 提前 / 间隔重响），生成记录时复制过去。
     #[serde(default)]
     pub remind: RemindWindow,
@@ -246,6 +369,7 @@ impl Plan {
             note,
             time,
             repeat: RepeatRule::Daily,
+            calendar: Calendar::Solar,
             remind: RemindWindow::default(),
             enabled: true,
             created_at: Local::now(),
@@ -302,7 +426,7 @@ impl Plan {
         let start = now.date_naive();
         for offset in 0..=366 * 8 {
             let date = start + chrono::Duration::days(offset);
-            if !self.repeat.occurs_on(date) {
+            if !self.repeat.occurs_on_in(date, self.calendar) {
                 continue;
             }
             if let Some(occ) = date.and_time(self.time).and_local_timezone(Local).single() {
@@ -875,6 +999,69 @@ impl Doc {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    // ---- 农历（Calendar::Lunar）----
+
+    /// 农历八月十五（中秋）：2026-09-25 应命中，前后一天不命中。
+    #[test]
+    fn lunar_yearly_hits_mid_autumn() {
+        let rule = RepeatRule::Yearly { month: 8, day: 15 };
+        assert!(
+            rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 9, 25).unwrap(), Calendar::Lunar),
+            "2026-09-25 是农历八月十五"
+        );
+        assert!(!rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 9, 24).unwrap(), Calendar::Lunar));
+        assert!(!rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 9, 26).unwrap(), Calendar::Lunar));
+        // 同一天按公历判断不该命中（公历 8 月 15 日才是）
+        assert!(!rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 9, 25).unwrap(), Calendar::Solar));
+    }
+
+    /// 农历正月初一（春节）：2026-02-17。
+    #[test]
+    fn lunar_yearly_hits_spring_festival() {
+        let rule = RepeatRule::Yearly { month: 1, day: 1 };
+        assert!(rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 2, 17).unwrap(), Calendar::Lunar));
+        assert!(!rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 2, 18).unwrap(), Calendar::Lunar));
+    }
+
+    /// 农历每月初一：2026-02-17 与 2026-03-19 都应是初一。
+    #[test]
+    fn lunar_monthly_hits_first_day() {
+        let rule = RepeatRule::Monthly { day: 1 };
+        assert!(rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 2, 17).unwrap(), Calendar::Lunar));
+        assert!(rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 3, 19).unwrap(), Calendar::Lunar));
+        assert!(!rule.occurs_on_in(NaiveDate::from_ymd_opt(2026, 2, 18).unwrap(), Calendar::Lunar));
+    }
+
+    /// 农历「每天」与日历无关；「每周」在农历下按公历星期兜底（不 panic）。
+    #[test]
+    fn lunar_daily_and_weekly_fallback() {
+        let d = NaiveDate::from_ymd_opt(2026, 9, 25).unwrap();
+        assert!(RepeatRule::Daily.occurs_on_in(d, Calendar::Lunar));
+        // 2026-09-25 是周五（星期一索引 4）
+        let mut wd = [false; 7];
+        wd[4] = true;
+        assert!(RepeatRule::Weekly { weekdays: wd }.occurs_on_in(d, Calendar::Lunar));
+    }
+
+    /// 文案：农历规则要带上「农历」字样。
+    #[test]
+    fn lunar_labels() {
+        assert_eq!(
+            RepeatRule::Yearly { month: 8, day: 15 }.label_in(Calendar::Lunar),
+            "农历8月15日"
+        );
+        assert_eq!(
+            RepeatRule::Monthly { day: 1 }.label_in(Calendar::Lunar),
+            "农历每月1日"
+        );
+        assert_eq!(RepeatRule::Daily.label_in(Calendar::Lunar), "每天");
+        // 公历文案保持原样
+        assert_eq!(
+            RepeatRule::Yearly { month: 8, day: 15 }.label_in(Calendar::Solar),
+            "每年 8 月 15 日"
+        );
+    }
 
     fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Local> {
         Local

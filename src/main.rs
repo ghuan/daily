@@ -20,7 +20,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use uuid::Uuid;
 
-use model::{fmt_time, DayRecord, Doc, Plan, RemindWindow, RepeatRule};
+use model::{fmt_time, Calendar, DayRecord, Doc, Plan, RemindWindow, RepeatRule};
 use store::{DocStore, GitConfig, GitStore, Kind, Settings};
 
 const APP_TITLE: &str = "小铃 · 计划与提醒";
@@ -1059,6 +1059,8 @@ struct EditState {
     hour: u32,
     minute: u32,
     repeat_kind: RepeatKind,
+    /// 重复规则按公历还是农历解释（农历下不提供「每周」）。
+    calendar: Calendar,
     /// 提前几天开始提醒。
     adv_days: u32,
     /// 提前多少分钟开始提醒（与 adv_days 叠加）。
@@ -1103,6 +1105,7 @@ impl EditState {
             hour: 9,
             minute: 0,
             repeat_kind: RepeatKind::Daily,
+            calendar: Calendar::Solar,
             adv_days: 0,
             adv_minutes: 0,
             adv_unit: 0,
@@ -1173,6 +1176,7 @@ impl EditState {
             hour: p.time.hour(),
             minute: p.time.minute(),
             repeat_kind,
+            calendar: p.calendar,
             adv_days: p.remind.advance_days,
         adv_minutes: p.remind.advance_minutes,
         adv_unit: if p.remind.advance_days > 0 { 1 } else if p.remind.advance_minutes > 0 { 2 } else { 0 },
@@ -1259,6 +1263,7 @@ impl EditState {
             note: self.note.trim().to_string(),
             time: self.time(),
             repeat: self.repeat()?,
+            calendar: self.calendar,
             remind: self.remind()?,
         })
     }
@@ -1275,6 +1280,8 @@ struct Draft {
     note: String,
     time: NaiveTime,
     repeat: RepeatRule,
+    /// 重复规则按公历还是农历解释。
+    calendar: Calendar,
     remind: RemindWindow,
 }
 fn repeat_kind_label(kind: RepeatKind) -> &'static str {
@@ -2282,7 +2289,7 @@ impl PlanApp {
             }
             let mut date = start;
             while date <= end {
-                if template.repeat.occurs_on(date)
+                if template.repeat.occurs_on_in(date, template.calendar)
                     && self.doc.record_for(template.id, date).is_none()
                 {
                     created.push(DayRecord::from_template(template, date));
@@ -2690,6 +2697,7 @@ impl PlanApp {
             note,
             time,
             repeat,
+            calendar,
             remind,
         } = match state.build() {
             Ok(v) => v,
@@ -2750,6 +2758,7 @@ impl PlanApp {
                     t.note = note;
                     t.time = time;
                     t.repeat = repeat;
+                    t.calendar = calendar;
                     t.remind = remind;
                 }
                 self.sync_template_future_records(template_id, today);
@@ -2787,7 +2796,7 @@ impl PlanApp {
                 if self
                     .doc
                     .template(template_id)
-                    .is_some_and(|t| t.repeat.occurs_on(state.date))
+                    .is_some_and(|t| t.repeat.occurs_on_in(state.date, t.calendar))
                 {
                     if let Some(t) = self.doc.template(template_id) {
                         let mut rec = DayRecord::from_template(t, state.date);
@@ -5354,9 +5363,9 @@ fn template_card(
                     RichText::new({
                         let hint = t.remind.hint_short();
                         if hint.is_empty() {
-                            format!("{}  {}", t.repeat.label(), model::fmt_time(t.time))
+                            format!("{}  {}", t.repeat.label_in(t.calendar), model::fmt_time(t.time))
                         } else {
-                            format!("{}  {}  {}", t.repeat.label(), hint, model::fmt_time(t.time))
+                            format!("{}  {}  {}", t.repeat.label_in(t.calendar), hint, model::fmt_time(t.time))
                         }
                     })
                     .size(12.0)
@@ -6538,6 +6547,45 @@ fn ui_edit_dialog(app: &mut PlanApp, ctx: &egui::Context) {
             ui.add_space(8.0);
 
             if state.is_template() {
+                // 日历类型：公历 / 农历。选农历后「每周」不再提供
+                // （农历没有星期概念，用户明确要求去掉这一项）。
+                edit_field_label(ui, "日历");
+                ui.horizontal(|ui| {
+                    for (cal, text) in [(Calendar::Solar, "公历"), (Calendar::Lunar, "农历")] {
+                        let selected = state.calendar == cal;
+                        let button = egui::Button::new(
+                            RichText::new(text).size(12.5).strong().color(if selected {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT
+                            }),
+                        )
+                        .fill(if selected { theme::ACCENT } else { theme::CARD_HOVER })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if selected { theme::ACCENT } else { theme::BORDER },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(9))
+                        .min_size(egui::vec2(64.0, 30.0));
+                        if ui.add(button).clicked() && !selected {
+                            state.calendar = cal;
+                            // 从公历切到农历时，若当前是「每周」，回落到「每月」
+                            // （农历不提供每周，避免留下不可用的选项）。
+                            if cal == Calendar::Lunar && state.repeat_kind == RepeatKind::Weekly {
+                                state.repeat_kind = RepeatKind::Monthly;
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let hint = if state.calendar == Calendar::Lunar {
+                        "按农历计算「每月 / 每年」"
+                    } else {
+                        "按公历计算"
+                    };
+                    ui.label(RichText::new(hint).size(11.0).color(theme::TEXT_WEAK));
+                });
+                ui.add_space(8.0);
+
                 edit_field_label(ui, "生成规则");
                 egui::Frame::NONE
                     .fill(theme::CARD_HOVER)
@@ -6555,11 +6603,14 @@ fn ui_edit_dialog(app: &mut PlanApp, ctx: &egui::Context) {
                                     RepeatKind::Daily,
                                     "每天",
                                 );
-                                ui.selectable_value(
-                                    &mut state.repeat_kind,
-                                    RepeatKind::Weekly,
-                                    "每周",
-                                );
+                                // 农历没有星期概念 → 选农历时不提供「每周」
+                                if state.calendar == Calendar::Solar {
+                                    ui.selectable_value(
+                                        &mut state.repeat_kind,
+                                        RepeatKind::Weekly,
+                                        "每周",
+                                    );
+                                }
                                 ui.selectable_value(
                                     &mut state.repeat_kind,
                                     RepeatKind::Monthly,

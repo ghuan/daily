@@ -2624,9 +2624,15 @@ impl PlanApp {
             .iter()
             .filter(|r| r.template_id == Some(template_id) && !r.cancelled)
             .count();
+        let title = t.title.clone();
+        // 必须走统一入口：它会置 `dialog_just_opened`，让「点外面关闭」检测
+        // 豁免打开弹窗的那一帧。否则点「删除」按钮的同一帧，点击位置在弹窗
+        // 矩形之外 → 判定成「点了外面」→ 确认弹窗刚出现就被关掉（用户看到闪一下）。
+        // 其它弹窗（设置/查看/删除记录/冲突）都走了这里，只有这个漏了。
+        self.close_all_dialogs_except(DialogKeep::DeleteTemplate);
         self.delete_prompt = Some(DeletePrompt {
             template_id,
-            title: t.title.clone(),
+            title,
             record_count,
             // 默认不勾选：删模板不动历史记录，最保守。
             remove_records: false,
@@ -7626,6 +7632,39 @@ mod workflow_tests {
         app.doc.templates.push(t);
         app.materialize_range(date(2026, 11, 2), date(2026, 11, 4), "test", true);
         (app, template_id)
+    }
+
+    /// 点「删除」打开确认弹窗时，必须置 dialog_just_opened，
+    /// 否则同一帧的外点检测会把刚出现的弹窗立即关掉（用户看到闪一下）。
+    #[test]
+    fn ask_delete_template_marks_dialog_just_opened() {
+        let (mut app, template_id) = app_with_template();
+        assert!(!app.dialog_just_opened, "初始应为 false");
+        app.ask_delete_template(template_id);
+        assert!(
+            app.dialog_just_opened,
+            "删除确认弹窗打开的那一帧必须豁免外点检测"
+        );
+        assert!(app.delete_prompt.is_some(), "确认弹窗数据应就位");
+    }
+
+    /// 其它弹窗入口同样置标记（回归保护）。
+    #[test]
+    fn all_dialog_openers_mark_just_opened() {
+        let mut app = base_app();
+        app.open_settings();
+        assert!(app.dialog_just_opened);
+        app.dialog_just_opened = false;
+        app.open_record_view(Uuid::new_v4());
+        assert!(app.dialog_just_opened);
+        app.dialog_just_opened = false;
+        app.open_record_delete(RecordDeletePrompt {
+            record_id: Uuid::new_v4(),
+            title: "x".into(),
+            date: Local::now().date_naive(),
+            time: NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default(),
+        });
+        assert!(app.dialog_just_opened);
     }
 
     #[test]

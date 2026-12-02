@@ -4505,13 +4505,32 @@ fn ui_month_grid(app: &mut PlanApp, ui: &mut egui::Ui, today: NaiveDate) {
         } else {
             theme::TEXT
         };
+        let day_text = date.day().to_string();
         painter.text(
             cell.left_top() + egui::vec2(9.0, 5.0),
             egui::Align2::LEFT_TOP,
-            date.day().to_string(),
+            &day_text,
             egui::FontId::proportional(13.0),
             day_fg,
         );
+        // 日号右侧补农历日（「初六」）。空间有限，只显示日、不带月份；
+        // 非本月格子沿用淡色，与日号一致。
+        // 偏移按日号位数动态算：两位数日期（10~31）要给日号多留几个像素，
+        // 否则农历会贴到格子右边界。
+        if let Some(ld) = model::lunar_day_label(date) {
+            let day_w = if day_text.len() > 1 { 17.0 } else { 9.0 };
+            painter.text(
+                cell.left_top() + egui::vec2(9.0 + day_w + 4.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                ld,
+                egui::FontId::proportional(9.5),
+                if !in_month {
+                    Color32::from_rgb(198, 203, 214)
+                } else {
+                    Color32::from_rgb(150, 158, 176)
+                },
+            );
+        }
 
         if in_month && data.total > 0 {
             // 有计划 → 蓝点；当天全部完成 → 绿点
@@ -4694,6 +4713,14 @@ fn ui_day_group(app: &mut PlanApp, ui: &mut egui::Ui, date: NaiveDate, today: Na
                 theme::TEXT
             }),
         );
+        // 日期后补农历（「九月十八」），弱化显示不抢主日期。
+        if let Some(lunar) = model::lunar_label(date) {
+            ui.label(
+                RichText::new(lunar)
+                    .size(11.5)
+                    .color(theme::TEXT_WEAK),
+            );
+        }
         if date == today {
             badge(ui, "今天", theme::ACCENT, theme::ACCENT_SOFT);
         }

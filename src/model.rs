@@ -188,6 +188,51 @@ fn solar_to_lunar(date: NaiveDate) -> Option<(u32, u32)> {
     Some((month.max(1), day.max(1)))
 }
 
+/// 农历月份中文名。
+fn lunar_month_cn(m: u32) -> &'static str {
+    match m {
+        1 => "正月",
+        2 => "二月",
+        3 => "三月",
+        4 => "四月",
+        5 => "五月",
+        6 => "六月",
+        7 => "七月",
+        8 => "八月",
+        9 => "九月",
+        10 => "十月",
+        11 => "冬月",
+        12 => "腊月",
+        _ => "",
+    }
+}
+
+/// 农历日中文名：初一~初十、十一~十九、二十、廿一~廿九、三十。
+fn lunar_day_cn(d: u32) -> String {
+    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    match d {
+        1..=9 => format!("初{}", DIGITS[d as usize]),
+        10 => "初十".into(),
+        11..=19 => format!("十{}", DIGITS[(d - 10) as usize]),
+        20 => "二十".into(),
+        21..=29 => format!("廿{}", DIGITS[(d - 20) as usize]),
+        30 => "三十".into(),
+        _ => String::new(),
+    }
+}
+
+/// 公历日期 → 农历日文案（「初六」），供日历格子显示（空间小，不带月份）。
+pub fn lunar_day_label(date: NaiveDate) -> Option<String> {
+    let (_, d) = solar_to_lunar(date)?;
+    Some(lunar_day_cn(d))
+}
+
+/// 公历日期 → 完整农历文案（「九月十八」），供列表日期头显示。
+pub fn lunar_label(date: NaiveDate) -> Option<String> {
+    let (m, d) = solar_to_lunar(date)?;
+    Some(format!("{}{}", lunar_month_cn(m), lunar_day_cn(d)))
+}
+
 /// 该公历日期所在**农历月**的天数（29 或 30）。
 ///
 /// 农历大月 30 天、小月 29 天。用于「每月三十」在小月时兜底到该月末日。

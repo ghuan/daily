@@ -2790,6 +2790,7 @@ impl PlanApp {
                 let mut t = Plan::new(title, note, time);
                 t.tag = tag;
                 t.repeat = repeat;
+                t.calendar = calendar;
                 t.remind = remind;
                 let template_id = t.id;
                 self.doc.templates.push(t);
@@ -7483,6 +7484,45 @@ mod workflow_tests {
     }
 
     #[test]
+    /// 新建模板时必须保存 calendar，否则选农历会被存成公历
+    /// （用户实测：列表里「农历生日」显示成「每年 10 月 19 日」）。
+    #[test]
+    fn new_template_keeps_lunar_calendar() {
+        let mut app = base_app();
+        let mut state = EditState::new_template();
+        state.title = "老婆农历生日".into();
+        state.calendar = Calendar::Lunar;
+        state.repeat_kind = RepeatKind::Yearly;
+        state.year_month = 10;
+        state.year_day = 19;
+        app.edit = Some(state);
+        app.save_edit();
+
+        let t = app.doc.templates.last().expect("应新建模板");
+        assert_eq!(t.calendar, Calendar::Lunar, "新建模板应保存农历");
+        assert_eq!(t.repeat, RepeatRule::Yearly { month: 10, day: 19 });
+        // 列表文案要带「农历」
+        assert_eq!(t.repeat.label_in(t.calendar), "农历10月19日");
+    }
+
+    /// 编辑已有模板时切换日历也要生效。
+    #[test]
+    fn editing_template_switches_calendar() {
+        let mut app = base_app();
+        let mut t = Plan::new("生日".into(), String::new(), time(9, 0));
+        t.repeat = RepeatRule::Yearly { month: 12, day: 10 };
+        let id = t.id;
+        app.doc.templates.push(t);
+
+        let mut st = EditState::from_template(&app.doc.templates[0]);
+        st.calendar = Calendar::Lunar;
+        st.target = Some(EditTarget::Template(id));
+        app.edit = Some(st);
+        app.save_edit();
+
+        assert_eq!(app.doc.template(id).unwrap().calendar, Calendar::Lunar);
+    }
+
     fn new_record_does_not_fire_immediately() {
         let mut app = base_app();
         let today = Local::now().date_naive();

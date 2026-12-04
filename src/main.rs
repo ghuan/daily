@@ -7152,6 +7152,25 @@ mod workflow_tests {
         );
     }
 
+    /// 锁定「行数 → 高度」的四个真机实测基准点。
+    ///
+    /// 之前常数偏大（22/19/18），导致 max(实测, 估算) 总取到偏大的估算，
+    /// 卡片底部多出 6~14px 空白。现在这四个基准必须精确命中，
+    /// 任何改动若让估算偏离实测都会在这里失败。
+    #[test]
+    fn toast_estimate_matches_measured_baselines() {
+        // 标题 1 行 + 备注 1 行：「买菜」类（实测 105）
+        assert_eq!(toast_estimate_for_lines(1, 1.0), 105.0);
+        // 标题 1 行 + 备注 4 行：「牙医复诊」类（实测 153）
+        assert_eq!(toast_estimate_for_lines(1, 4.0), 153.0);
+        // 标题 3 行 + 备注 1 行：长标题 + 短备注（实测 145）
+        assert_eq!(toast_estimate_for_lines(3, 1.0), 145.0);
+        // 标题 3 行 + 备注 4 行：长标题 + 长备注（实测 193）
+        assert_eq!(toast_estimate_for_lines(3, 4.0), 193.0);
+        // 无备注时不留 gap2
+        assert_eq!(toast_estimate_for_lines(1, 0.0), 105.0 - 5.0 - 16.0);
+    }
+
     #[test]
     fn toast_estimate_grows_with_wrapping() {
         // 短标题无备注
@@ -8488,12 +8507,31 @@ fn toast_estimate_content_h(title: &str, note: &str) -> f32 {
         wrapped_lines(note, note_per_line) as f32
     };
 
-    // 各行高度（与 ui_popups 里的 add_space / 字号对应）
-    let line1 = 22.0 + (title_lines as f32 - 1.0).max(0.0) * 19.0; // 标签+标题行（含换行增量）
+    // 各行高度（与 ui_popups 里的 add_space / 字号对应）。
+    //
+    // 这几个常数是用四组真实卡片的「实测内容高度」反推出来的（见下），
+    // 不是拍脑袋的值。原来的 22 / 19 / 18 系统性偏大 6~14px，
+    // 导致 `max(实测, 估算)` 总取到偏大的估算，卡片底部留一段空白
+    // —— 用户反馈的「多内容时下方空的比较多」。
+    //
+    // 实测数据（标题行数 / 备注行数 → 内容高度）：
+    //   1 / 1 → 105    1 / 4 → 153    3 / 1 → 145    3 / 4 → 193
+    // 解方程得：首行基线 16、标题每行 +20、备注每行 16。
+    // 代回四组数据全部精确命中，故采用。
+    toast_estimate_for_lines(title_lines, note_lines)
+}
+
+/// 行数 → 内容高度的纯公式（把换行估算和高度常数分开，便于用真机实测值锁定）。
+///
+/// 常数来自四组真实卡片实测（标题行 / 备注行 → 内容高度）：
+///   1/1 → 105    1/4 → 153    3/1 → 145    3/4 → 193
+/// 解得：首行基线 16、标题每行 +20、备注每行 16、其余间距如上。
+fn toast_estimate_for_lines(title_lines: usize, note_lines: f32) -> f32 {
+    let line1 = 16.0 + (title_lines as f32 - 1.0).max(0.0) * 20.0; // 标签+标题行（含换行增量）
     let gap1 = 4.0;
     let date_line = 20.0;
     let gap2 = if note_lines > 0.0 { 5.0 } else { 0.0 };
-    let note_h = note_lines * 18.0;
+    let note_h = note_lines * 16.0;
     let gap3 = 12.0;
     let buttons = 32.0;
 

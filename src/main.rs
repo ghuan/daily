@@ -7157,6 +7157,33 @@ mod workflow_tests {
     /// 之前常数偏大（22/19/18），导致 max(实测, 估算) 总取到偏大的估算，
     /// 卡片底部多出 6~14px 空白。现在这四个基准必须精确命中，
     /// 任何改动若让估算偏离实测都会在这里失败。
+    /// 换行估算必须按视觉宽度算：英文/数字比中文窄得多。
+    ///
+    /// 实测踩过：「...mysql没有测试过...」这种 65 字符的混合行，
+    /// 按字符数（65/31）会算成 3 行，实际只渲染 2 行 —— 多估的 1 行
+    /// 就是卡片底部多出的 16px 空白。
+    #[test]
+    fn wrapped_lines_counts_ascii_as_narrower() {
+        // 含 "2." "mysql" 与半角逗号的混合行，共 65 字符
+        let mixed = "2. 新版没发版，主分支已经是温州那套，只有人大金仓的测试过，mysql没有测试过，导致新项目部署的是老版本，也没法平滑升级新版本";
+        assert_eq!(
+            wrapped_lines(mixed, 31.0),
+            2,
+            "混合行应按视觉宽度算成 2 行（字符数会被误算成 3 行）"
+        );
+
+        // 纯中文同样宽度仍按字符数：30 个中文字放得下 31 字/行 → 1 行
+        let chinese = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+        assert_eq!(wrapped_lines(chinese, 31.0), 1);
+
+        // 纯中文 62 字 → 2 行
+        let chinese2 = format!("{chinese}{chinese}");
+        assert_eq!(wrapped_lines(&chinese2, 31.0), 2);
+
+        // 空文本至少算 1 行（避免 0 高度卡片）
+        assert_eq!(wrapped_lines("", 31.0), 1);
+    }
+
     #[test]
     fn toast_estimate_matches_measured_baselines() {
         // 标题 1 行 + 备注 1 行：「买菜」类（实测 105）
@@ -8576,11 +8603,23 @@ fn pick_manual_popups(
 }
 
 /// 估算一段文本在给定每行字数下占几行（按字符数粗估，中文/英文统一处理）。
+/// 一段文字的「视觉宽度」，单位是**一个中文字宽**。
+///
+/// 英文/数字/半角标点比中文窄得多（约 0.55 倍），按字符个数直接除会严重高估：
+/// 实测「...mysql没有测试过...」这种混合行有 65 个字符，按 31 字/行算成 3 行，
+/// 实际只占 2 行 —— 多估的 1 行就是卡片底部多出来的 16px 空白
+/// （用户反馈「多内容时下方空的比较多」，并正确猜到是换行导致的）。
+fn text_visual_units(s: &str) -> f32 {
+    s.chars()
+        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+        .sum()
+}
+
 fn wrapped_lines(text: &str, chars_per_line: f32) -> usize {
     let mut total = 0usize;
     for line in text.lines() {
-        let n = line.chars().count() as f32;
-        total += (n / chars_per_line).ceil().max(1.0) as usize;
+        let w = text_visual_units(line);
+        total += (w / chars_per_line).ceil().max(1.0) as usize;
     }
     total.max(1)
 }

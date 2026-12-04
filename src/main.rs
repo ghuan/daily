@@ -8446,7 +8446,12 @@ fn git_config_eq(a: &GitConfig, b: &GitConfig) -> bool {
 
 /// 提醒窗的内边距（顶部略小于底部，按钮不会压在圆角上）。
 const TOAST_PAD_TOP: f32 = 13.0;
-const TOAST_PAD_BOTTOM: f32 = 17.0;
+/// 卡片底部内边距。
+///
+/// 原来 17，比顶部 13 多 4——实测卡片按钮下方会多出一截空白
+/// （用户反馈「多内容时下方空的比较多」）。收到 12 后与顶部基本对称，
+/// 卡片整体更紧凑。
+const TOAST_PAD_BOTTOM: f32 = 12.0;
 
 /// 标签配色：同一标签名永远得到同一个颜色，不随记录顺序变化。
 fn tag_color(tag: &str) -> Color32 {
@@ -8889,7 +8894,13 @@ fn ui_popups(app: &mut PlanApp, ctx: &egui::Context) {
                         // - `horizontal_top()` 只设了 cross_align=Min，主轴仍是 Center，
                         //   标题占 3 行时标签仍会被居中（实测踩过）。
                         // 只有直接指定 left_to_right(Align::Min) 才是真正的顶端对齐。
-                        let row_size = ui.available_size_before_wrap();
+                        // 只取宽度：高度必须交给内容自适应。
+                        // 原来用 `available_size_before_wrap()` 会把这一行
+                        // 撑到「剩余全部高度」，于是 scope 的 rect 量到的
+                        // 是窗口可用高度、而不是真实内容高度 —— 卡片高度
+                        // 永远收敛不到内容实际大小，底部就留一段空白
+                        // （用户反馈「多内容时下方空的比较多」）。
+                        let row_size = egui::vec2(ui.available_width(), 0.0);
                         let row_layout = egui::Layout::left_to_right(egui::Align::Min);
                         ui.allocate_ui_with_layout(row_size, row_layout, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;

@@ -1347,6 +1347,17 @@ fn grace_chip(text: &str, active: bool) -> egui::Button<'static> {
 
 // ============================== 提醒弹窗 ==============================
 
+/// 单张卡片的绘制心跳与重建计数（白屏看门狗用）。
+#[derive(Clone, Copy)]
+struct ToastPaintState {
+    /// 回调累计执行次数。
+    ticks: u64,
+    /// 最近一次回调的时刻。
+    last: Instant,
+    /// 因为判定白屏而重建过几次。用于给重建加上限，避免无休止重建。
+    rebuilds: u32,
+}
+
 /// 右下角独立通知小窗里的一条待处理提醒。
 #[derive(Clone)]
 struct Popup {
@@ -1594,6 +1605,12 @@ struct PlanApp {
     /// 用自建集合记录，而不是读 viewport.visible()——隐藏窗口下那个 API 返回
     /// None，会让判断失效（上次失败的根因）。
     shown_viewports: Arc<Mutex<std::collections::HashSet<egui::ViewportId>>>,
+    /// toast 渲染回调的累计执行次数与最近一次执行时刻。
+    ///
+    /// 用于检测「卡片长时间白屏」：长期运行后 show_viewport_immediate
+    /// 可能停止产出可提交的画面，但窗口本身还在、内容全白。
+    /// 若某张卡片超过 WATCHDOG 仍未被绘制一次，就销毁并重建它的 viewport。
+    toast_paint_ticks: Arc<Mutex<std::collections::HashMap<Uuid, ToastPaintState>>>,
     /// 每个提醒窗上一帧实际占用的内容高度（不含内边距），用于把窗口收到刚好包住内容。
     popup_heights: std::collections::HashMap<Uuid, f32>,
     last_tick: Instant,
@@ -1807,6 +1824,7 @@ impl PlanApp {
             popups: demo_popups(),
             pending_repopups: Vec::new(),
             shown_viewports: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            toast_paint_ticks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             popup_heights: std::collections::HashMap::new(),
             last_tick: Instant::now(),
             last_conflict_scan: Instant::now() - Duration::from_secs(60), // 启动后尽检
@@ -7184,6 +7202,37 @@ mod workflow_tests {
         assert_eq!(wrapped_lines("", 31.0), 1);
     }
 
+    /// 白屏看门狗的判定规则：回调心跳停了超过阈值才重建，
+    /// 且重建次数有上限，避免偶发卡顿导致无休止重建抖动。
+    #[test]
+    fn toast_stall_watchdog_rules() {
+        let now = Instant::now();
+        let threshold = Duration::from_secs(30);
+
+        // 心跳新鲜（刚画过）→ 不重建
+        let fresh = ToastPaintState {
+            ticks: 10,
+            last: now - Duration::from_secs(1),
+            rebuilds: 0,
+        };
+        assert!(!is_toast_stalled(&fresh, now, threshold));
+
+        // 心跳超过阈值没更新 → 判定卡死，需要重建
+        let stalled = ToastPaintState {
+            ticks: 10,
+            last: now - Duration::from_secs(31),
+            rebuilds: 0,
+        };
+        assert!(is_toast_stalled(&stalled, now, threshold));
+
+        // 重建次数已达上限 → 不再重建（避免抖动）
+        let exhausted = ToastPaintState {
+            ticks: 10,
+            last: now - Duration::from_secs(31),
+            rebuilds: 5,
+        };
+        assert!(!is_toast_stalled(&exhausted, now, threshold));
+    }
     #[test]
     fn toast_estimate_matches_measured_baselines() {
         // 标题 1 行 + 备注 1 行：「买菜」类（实测 105）
@@ -7449,6 +7498,7 @@ mod workflow_tests {
             popups: Vec::new(),
             pending_repopups: Vec::new(),
             shown_viewports: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            toast_paint_ticks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             popup_heights: std::collections::HashMap::new(),
             last_tick: Instant::now(),
             last_conflict_scan: Instant::now() - Duration::from_secs(60), // 启动后尽检
@@ -8558,6 +8608,17 @@ fn toast_estimate_content_h(title: &str, note: &str) -> f32 {
 /// 常数来自四组真实卡片实测（标题行 / 备注行 → 内容高度）：
 ///   1/1 → 105    1/4 → 153    3/1 → 145    3/4 → 193
 /// 解得：首行基线 16、标题每行 +20、备注每行 16、其余间距如上。
+/// 卡片是否「长时间没被画过」——白屏看门狗的判定核心。
+///
+/// 返回 true 表示需要重建该卡片的 viewport。
+/// 已达重建上限时返回 false：说明重建也救不回来，不再反复抖动。
+/// 同一张卡片最多自动重建几次；超过就认为重建也救不回来，停止抖动。
+const TOAST_MAX_REBUILDS: u32 = 5;
+
+fn is_toast_stalled(st: &ToastPaintState, now: Instant, threshold: Duration) -> bool {
+    st.rebuilds < TOAST_MAX_REBUILDS && now.duration_since(st.last) > threshold
+}
+
 fn toast_estimate_for_lines(title_lines: usize, note_lines: f32) -> f32 {
     let line1 = 16.0 + (title_lines as f32 - 1.0).max(0.0) * 20.0; // 标签+标题行（含换行增量）
     let gap1 = 4.0;
@@ -8771,6 +8832,47 @@ fn ui_popups(app: &mut PlanApp, ctx: &egui::Context) {
         });
     }
 
+    // ---- 白屏看门狗 ----
+    // 长期运行（实测 1 天）后 immediate viewport 可能停止产出可提交的画面：
+    // 窗口还在、内容全白、消息循环正常、主窗口渲染也正常，但卡片就是不画。
+    // 此时绘制心跳（toast_paint_ticks）会停住 —— 据此判定并把窗口重建一次：
+    // 移除 shown 标记（重新走「隐藏建窗→首帧画好再显示」）并清掉高度缓存，
+    // 让 eframe 重新走一次建窗流程。
+    //
+    // 阈值 30 秒：正常时回调每帧都跑（心跳持续刷新），只有真的卡死才会超时。
+    {
+        const STALL_AFTER: Duration = Duration::from_secs(30);
+
+        let now_i = Instant::now();
+        let mut rebuild: Vec<Uuid> = Vec::new();
+        {
+            let mut ticks = app.toast_paint_ticks.lock().unwrap();
+            ticks.retain(|id, _| app.popups.iter().any(|p| p.record_id == *id));
+            for p in &app.popups {
+                if let Some(st) = ticks.get_mut(&p.record_id) {
+                    if now_i.duration_since(st.last) > STALL_AFTER {
+                        // 重建后把时间戳重新播种，看门狗才能在下一个周期再检查一次；
+                        // 否则条目被删掉会退化成「从未画过」而永不再触发。
+                        st.last = now_i;
+                        st.rebuilds = st.rebuilds.saturating_add(1);
+                        // 重建次数太多说明不是偶发卡顿，放弃重建、避免无休止抖动。
+                        if st.rebuilds < TOAST_MAX_REBUILDS {
+                            rebuild.push(p.record_id);
+                        }
+                    }
+                }
+            }
+        }
+        if !rebuild.is_empty() {
+            let mut shown = app.shown_viewports.lock().unwrap();
+            for id in &rebuild {
+                shown.remove(&egui::ViewportId::from_hash_of(("record-toast", *id)));
+                app.popup_heights.remove(id);
+            }
+            drop(shown);
+            ctx.request_repaint();
+        }
+    }
     if app.popups.is_empty() {
         app.popup_heights.clear();
         return;
@@ -8865,8 +8967,24 @@ fn ui_popups(app: &mut PlanApp, ctx: &egui::Context) {
             .with_visible(already_shown);
 
         let shown_for_view = Arc::clone(&app.shown_viewports);
+        let paint_ticks = Arc::clone(&app.toast_paint_ticks);
+        let rec_id = popup.record_id;
         ctx.show_viewport_immediate(viewport_id, builder, |vui, _| {
             let vctx = vui.ctx().clone();
+            // 绘制心跳：回调真的跑起来了就记一笔。
+            // 看门狗据此判断「这张卡片最近有没有被画过」——长期运行后
+            // immediate viewport 可能不再产出可提交画面（窗口还在、内容全白），
+            // 心跳一停就说明需要重建这个 viewport。
+            {
+                let mut tk = paint_ticks.lock().unwrap();
+                let e = tk.entry(rec_id).or_insert(ToastPaintState {
+                    ticks: 0,
+                    last: Instant::now(),
+                    rebuilds: 0,
+                });
+                e.ticks = e.ticks.wrapping_add(1);
+                e.last = Instant::now();
+            }
             // 方案 A 的核心：用**弹窗这个窗口自己的** pixels_per_point 把
             // 物理像素工作区折成 points，布局在 points 里算完，egui-winit 再用
             // 同一个系数把 with_position / OuterPosition 乘回物理像素 —— 进/出
